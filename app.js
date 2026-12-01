@@ -5,7 +5,7 @@
 
   pdfjsLib.GlobalWorkerOptions.workerSrc = "vendor/pdf.worker.min.js";
   const {
-    PDFDocument, PDFName, PDFArray, PDFRawStream, decodePDFRawStream, degrees,
+    PDFDocument, PDFName, PDFArray, PDFRawStream, decodePDFRawStream, degrees, StandardFonts, rgb,
     pushGraphicsState, popGraphicsState, concatTransformationMatrix, drawObject: drawXObject,
   } = PDFLib;
 
@@ -206,6 +206,9 @@
     let i = 0;
     let opStart = -1;
     let operands = [];
+    let fill = "#000000";
+    let font = null;
+    const saved = [];
     while (i < n) {
       const c = bytes[i];
       if (isSpace(c)) { i++; continue; }
@@ -250,12 +253,85 @@
           (i + 2 >= n || isSpace(bytes[i + 2]) || isDelim(bytes[i + 2])))) i++;
         i = Math.min(n, i + 2);
       } else if (SHOW_OPS.has(word)) {
-        ops.push({ start: opStart, end: i, op: word, operands });
+        const o = { start: opStart, end: i, op: word, operands, fill, font };
+        o.parts = tjParts(bytes, o);
+        ops.push(o);
+      } else if (word === "q") {
+        saved.push([fill, font]);
+      } else if (word === "Q") {
+        if (saved.length) [fill, font] = saved.pop();
+      } else if (word === "Tf") {
+        font = operands[0]?.startsWith("/") ? operands[0].slice(1) : font;
+      } else {
+        fill = fillColor(word, operands) || fill;
       }
       opStart = -1;
       operands = [];
     }
     return ops;
+  }
+
+  // Color de relleno (el de las letras) que fija un operador, o null si no cambia.
+  function fillColor(word, operands) {
+    const v = operands.map(Number);
+    if (v.some((x) => Number.isNaN(x))) return word === "cs" ? "#000000" : null;
+    const to255 = (x) => Math.max(0, Math.min(255, Math.round(x * 255)));
+    const rgb = (r, g, b) => hex(to255(r), to255(g), to255(b));
+    const cmyk = (c, m, y, k) => rgb((1 - c) * (1 - k), (1 - m) * (1 - k), (1 - y) * (1 - k));
+    if (word === "g" && v.length === 1) return rgb(v[0], v[0], v[0]);
+    if (word === "rg" && v.length === 3) return rgb(...v);
+    if (word === "k" && v.length === 4) return cmyk(...v);
+    if (word === "cs") return "#000000";
+    if (word === "sc" || word === "scn") {
+      if (v.length === 1) return rgb(v[0], v[0], v[0]);
+      if (v.length === 3) return rgb(...v);
+      if (v.length === 4) return cmyk(...v);
+    }
+    return null;
+  }
+
+  // Algunos programas dibujan varias columnas de una fila con un solo TJ y huecos enormes
+  // entre ellas (p. ej. "62.400 … 521"). Se parte en trozos para editar cada uno por separado;
+  // partir un TJ en varios seguidos no cambia lo que se ve.
+  const TJ_GAP = 1000; // milésimas del tamaño de letra
+  function tjParts(bytes, o) {
+    if (o.op !== "TJ") return null;
+    const src = latin(bytes, o.start, o.end);
+    const a = src.indexOf("[");
+    const b = src.lastIndexOf("]");
+    if (a !== 0 || b < a) return null;
+    const parts = [[]];
+    let hasText = false;
+    let i = 1;
+    while (i < b) {
+      const c = src[i];
+      if (/\s/.test(c)) { i++; continue; }
+      const s = i;
+      if (c === "(") {
+        let depth = 0;
+        for (; i < b; i++) {
+          if (src[i] === "\\") i++;
+          else if (src[i] === "(") depth++;
+          else if (src[i] === ")" && --depth === 0) { i++; break; }
+        }
+      } else if (c === "<") {
+        while (i < b && src[i] !== ">") i++;
+        i++;
+      } else {
+        while (i < b && !/[\s()<\[\]]/.test(src[i])) i++;
+        if (i === s) return null;
+      }
+      const tok = src.slice(s, i);
+      const isText = c === "(" || c === "<";
+      if (!isText && Number(tok) < -TJ_GAP && hasText) {
+        parts.push([]);
+        hasText = false;
+      }
+      parts[parts.length - 1].push(tok);
+      if (isText) hasText = true;
+    }
+    if (!hasText && parts.length > 1) parts[parts.length - 2].push(...parts.pop());
+    return parts.length > 1 ? parts.map((p) => p.join(" ")) : null;
   }
 
   // Reescribe el contenido sustituyendo algunos operadores de texto.
@@ -280,10 +356,18 @@
   // así el resto de la línea no se mueve.
   function contentWithout(content, removals) {
     if (!removals.length) return content.bytes;
-    const adv = new Map(removals.map((r) => [r.op, r.advance]));
+    const adv = new Map(removals.map((r) => [String(r.op), r.advance]));
     return rewriteContent(content, (o, k) => {
-      if (!adv.has(k)) return null;
-      const shift = `[${adv.get(k)}] TJ`;
+      if (o.parts?.some((_, j) => adv.has(`${k}p${j}`))) {
+        // Solo se quitan los trozos editados; el hueco grande de delante se conserva.
+        return " " + o.parts.map((p, j) => {
+          if (!adv.has(`${k}p${j}`)) return `[${p}] TJ`;
+          const lead = /^[+-]?(\d+\.?\d*|\.\d+)(?=\s)/.exec(p);
+          return `[${lead ? lead[0] + " " : ""}${adv.get(`${k}p${j}`)}] TJ`;
+        }).join(" ") + " ";
+      }
+      if (!adv.has(String(k))) return null;
+      const shift = `[${adv.get(String(k))}] TJ`;
       if (o.op === "'") return ` T* ${shift} `;
       if (o.op === '"') return ` ${o.operands[0]} Tw ${o.operands[1]} Tc T* ${shift} `;
       return ` ${shift} `;
@@ -329,7 +413,7 @@
     return out.save();
   }
 
-  const removalsKey = (removals) => removals.map((r) => r.op).sort((a, b) => a - b).join(",");
+  const removalsKey = (removals) => removals.map((r) => String(r.op)).sort().join(",");
 
   // Hoja de pdf.js para dibujar: la original o, si se quitaron textos, una copia sin ellos.
   async function pageFor(doc, index, removals = doc.pages[index].textRemovals) {
@@ -374,14 +458,15 @@
   // Tipografía de un texto del PDF. Si viene incrustada se registra para dibujar con ella
   // (solo trae las letras usadas; las demás salen de la fuente parecida).
   let fontSeq = 0;
-  async function pdfFont(page, id, generic) {
+  async function pdfFont(page, id, generic, info) {
     let f = null;
     try { if (page.commonObjs.has(id)) f = page.commonObjs.get(id); } catch (e) { /* sin datos */ }
-    const name = f?.name || "";
+    const name = info?.family || f?.name || "";
+    if (info?.serif != null) generic = info.mono ? "monospace" : info.serif ? "serif" : "sans-serif";
     const font = {
       family: cssFamily(name, generic),
-      bold: !!f?.bold || /bold|black|heavy|semibold|demi/i.test(name),
-      italic: !!f?.italic || /italic|oblique/i.test(name),
+      bold: !!f?.bold || !!info?.bold || /bold|black|heavy|semibold|demi/i.test(name),
+      italic: !!f?.italic || !!info?.italic || /italic|oblique/i.test(name),
       embedded: null,
     };
     if (f?.data && !f.isType3Font && typeof FontFace === "function") {
@@ -395,6 +480,63 @@
       } catch (e) { /* se usa la fuente parecida */ }
     }
     return font;
+  }
+
+  // Datos de una tipografía de la hoja leídos del propio PDF: su nombre real (algunos programas
+  // la llaman "CIDFont+F1"), si es negrita, cursiva, con remates o de ancho fijo.
+  async function resourceFont(doc, index, resName) {
+    try {
+      const lib = await libDoc(doc);
+      const look = (o) => lib.context.lookup(o);
+      const fonts = look(look(lib.getPage(index).node.Resources())?.get(PDFName.of("Font")));
+      let dict = look(fonts?.get(PDFName.of(resName)));
+      if (!dict) return null;
+      const base = dict.get(PDFName.of("BaseFont"))?.decodeText?.() || dict.get(PDFName.of("BaseFont"))?.asString?.() || "";
+      const desc = look(dict.get(PDFName.of("DescendantFonts")));
+      if (desc instanceof PDFArray) dict = look(desc.get(0));
+      const fd = look(dict.get(PDFName.of("FontDescriptor")));
+      const num = (key) => look(fd?.get(PDFName.of(key)))?.asNumber?.();
+      const flags = num("Flags") || 0;
+      let names = {};
+      const file = look(fd?.get(PDFName.of("FontFile2")));
+      if (file instanceof PDFRawStream) names = ttfNames(decodePDFRawStream(file).decode());
+      const style = `${names.sub || ""} ${names.full || ""} ${base}`;
+      return {
+        family: names.family || String(base).replace(/^\//, ""),
+        bold: (names.weight || num("FontWeight") || 400) >= 600 || !!(flags & 262144) || /bold|black|heavy|semibold|demi/i.test(style),
+        italic: !!(flags & 64) || /italic|oblique/i.test(style),
+        serif: fd ? !!(flags & 2) : null,
+        mono: !!(flags & 1),
+      };
+    } catch (e) {
+      return null;
+    }
+  }
+
+  // Nombre y grosor guardados dentro de un archivo TrueType (tablas "name" y "OS/2").
+  function ttfNames(bytes) {
+    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const out = {};
+    const tables = {};
+    for (let i = 0, n = dv.getUint16(4); i < n; i++) {
+      const r = 12 + 16 * i;
+      tables[String.fromCharCode(...bytes.subarray(r, r + 4))] = dv.getUint32(r + 8);
+    }
+    if (tables["OS/2"] != null) out.weight = dv.getUint16(tables["OS/2"] + 4);
+    const t = tables.name;
+    if (t != null) {
+      const strings = t + dv.getUint16(t + 4);
+      const keys = { 1: "family", 2: "sub", 4: "full" };
+      for (let i = 0, n = dv.getUint16(t + 2); i < n; i++) {
+        const r = t + 6 + 12 * i;
+        const key = keys[dv.getUint16(r + 6)];
+        if (!key || out[key]) continue;
+        const b = bytes.subarray(strings + dv.getUint16(r + 10), strings + dv.getUint16(r + 10) + dv.getUint16(r + 8));
+        out[key] = dv.getUint16(r) === 1 ? String.fromCharCode(...b)
+          : String.fromCharCode(...Array.from({ length: b.length >> 1 }, (_, k) => (b[2 * k] << 8) | b[2 * k + 1]));
+      }
+    }
+    return out;
   }
 
   // La fuente incrustada solo sirve si dibuja el texto original con sus letras y su ancho reales
@@ -418,8 +560,9 @@
       state.blocks = (async () => {
         const content = await pageContent(doc, index);
         if (!content.ops.length) return [];
-        const tagged = rewriteContent(content, (o, k) =>
-          ` /IV${k} BMC ${latin(content.bytes, o.start, o.end)} EMC `);
+        const tagged = rewriteContent(content, (o, k) => o.parts
+          ? o.parts.map((p, j) => ` /IV${k}p${j} BMC [${p}] TJ EMC `).join("")
+          : ` /IV${k} BMC ${latin(content.bytes, o.start, o.end)} EMC `);
         const pdf = await pdfjsLib.getDocument({
           data: await singlePagePdf(doc, index, tagged),
           fontExtraProperties: true, // conserva los datos de las tipografías incrustadas
@@ -433,8 +576,8 @@
           const items = [];
           for (const it of tc.items) {
             if (it.type === "beginMarkedContent" || it.type === "beginMarkedContentProps") {
-              const m = /^IV(\d+)$/.exec(it.tag || "");
-              stack.push(m ? Number(m[1]) : null);
+              const m = /^IV(\d+(p\d+)?)$/.exec(it.tag || "");
+              stack.push(m ? m[1] : null);
             } else if (it.type === "endMarkedContent") {
               stack.pop();
             } else if (it.str && stack.length && stack[stack.length - 1] != null && !tc.styles[it.fontName]?.vertical) {
@@ -443,9 +586,11 @@
           }
           const fonts = {};
           for (const id of new Set(items.map((it) => it.fontName))) {
-            fonts[id] = await pdfFont(page, id, tc.styles[id]?.fontFamily);
+            const res = content.ops[parseInt(items.find((it) => it.fontName === id).op, 10)]?.font;
+            const info = res ? await resourceFont(doc, index, res) : null;
+            fonts[id] = await pdfFont(page, id, tc.styles[id]?.fontFamily, info);
           }
-          return groupLines(items, page, (id) => fonts[id]);
+          return groupLines(items, page, (id) => fonts[id], (op) => content.ops[parseInt(op, 10)]?.fill);
         } finally {
           pdf.destroy();
         }
@@ -454,7 +599,7 @@
     return state.blocks;
   }
 
-  function groupLines(items, page, fontOf) {
+  function groupLines(items, page, fontOf, fillOf = () => null) {
     const B = page.getViewport({ scale: 1, rotation: page.rotate }).transform;
     const lines = [];
     let cur = null;
@@ -529,6 +674,7 @@
         size: l.h,
         font: embeddedFits(l.font, l.text, l.h, l.end)
           ? { ...l.font, family: `"${l.font.embedded}", ${l.font.family}` } : l.font,
+        color: fillOf([...l.ops][0]),
         baseline: [px, py],
         angle,
         frame: { x: px - ey[0] * top, y: py - ey[1] * top, angle, w: l.end, h: l.h * 1.25 },
@@ -1517,7 +1663,7 @@
   // Texto equivalente a uno del PDF, colocado sobre su línea base.
   function textFromBlock(block) {
     const obj = {
-      type: "text", text: block.text, size: block.size, color: sampleColor(block.frame), angle: block.angle,
+      type: "text", text: block.text, size: block.size, color: block.color || sampleColor(block.frame), angle: block.angle,
       family: block.font.family, bold: block.font.bold, italic: block.font.italic, x: 0, y: 0,
     };
     measureCtx.font = fontCss(obj);
@@ -1741,8 +1887,86 @@
   // Dibuja las ediciones de una hoja en una imagen transparente que cubre la hoja sin girar.
   // Se incrusta a mano (color + máscara de transparencia) en vez de como PNG: en el PNG los
   // píxeles transparentes son negros y algunos visores dejan un borde gris alrededor de lo tapado.
+  // Tipografía estándar del PDF equivalente a la de un texto (mismas medidas que Arial,
+  // Times New Roman o Courier New), o null si usa la incrustada del documento.
+  function standardFont(obj) {
+    const fam = obj.family || FONT;
+    if (/"ivf\d+"/.test(fam)) return null;
+    const kind = /^\s*"?(Courier|Liberation Mono)/i.test(fam) ? "Courier"
+      : /^\s*"?(Times|Liberation Serif|DejaVu Serif)/i.test(fam) || /^[^,]*serif\s*$/.test(fam) ? "Times" : "Helvetica";
+    const style = (obj.bold ? "Bold" : "") + (obj.italic ? (kind === "Times" ? "Italic" : "Oblique") : "");
+    const name = kind === "Times" ? `TimesRoman${style}` : kind + style;
+    return StandardFonts[name] || StandardFonts[kind === "Times" ? "TimesRoman" : kind];
+  }
+
+  // Caja (en el marco base, sin girar) que ocupa un elemento, para saber si se tapan.
+  function objectBounds(o) {
+    if (o.type === "rect") return [o.x, o.y, o.x + o.w, o.y + o.h];
+    if (o.type === "image") return [o.x - o.w - o.h, o.y - o.w - o.h, o.x + o.w + o.h, o.y + o.w + o.h];
+    if (o.type === "mark") return [o.x - o.size, o.y - o.size, o.x + o.size, o.y + o.size];
+    if (o.type === "path") {
+      const xs = o.points.map((p) => p[0]);
+      const ys = o.points.map((p) => p[1]);
+      return [Math.min(...xs) - o.width, Math.min(...ys) - o.width, Math.max(...xs) + o.width, Math.max(...ys) + o.width];
+    }
+    const { w, h } = textBox(o);
+    const r = Math.hypot(w, h);
+    return [o.x - r, o.y - r, o.x + r, o.y + r];
+  }
+  const overlaps = (a, b) => a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3];
+
+  // Los textos se escriben como texto de verdad (nítido al imprimir y se puede copiar);
+  // lo demás va en una imagen. Un texto que algo dibujado después tapa se queda en la imagen.
+  async function drawEditTexts(out, page, pdfPage, edits) {
+    const fonts = (out.ivFonts ||= new Map());
+    const base = pdfPage.getViewport({ scale: 1, rotation: pdfPage.rotate });
+    const toPdf = invert(base.transform);
+    const rest = [];
+    const texts = [];
+    for (let i = edits.length - 1; i >= 0; i--) {
+      const o = edits[i];
+      if (o.hidden) continue;
+      const std = o.type === "text" && o.text.trim() ? standardFont(o) : null;
+      if (!std || rest.some((r) => overlaps(objectBounds(r), objectBounds(o)))) {
+        rest.unshift(o);
+        continue;
+      }
+      if (!fonts.has(std)) fonts.set(std, out.embedFont(std));
+      const font = await fonts.get(std);
+      try {
+        o.text.split("\n").forEach((line) => line && font.encodeText(line));
+      } catch (e) {
+        rest.unshift(o); // letras que la tipografía estándar no tiene
+        continue;
+      }
+      texts.unshift({ o, font });
+    }
+    for (const { o, font } of texts) {
+      measureCtx.font = fontCss(o);
+      measureCtx.textBaseline = "top";
+      const ascent = Math.abs(measureCtx.measureText("H").alphabeticBaseline) || o.size * 0.8;
+      measureCtx.textBaseline = "alphabetic";
+      const [cos, sin] = [Math.cos(o.angle), Math.sin(o.angle)];
+      const dir = [toPdf[0] * cos + toPdf[2] * sin, toPdf[1] * cos + toPdf[3] * sin];
+      const scale = Math.hypot(...dir);
+      const rotate = degrees((Math.atan2(dir[1], dir[0]) * 180) / Math.PI);
+      measureCtx.fillStyle = o.color;
+      const n = parseInt(String(measureCtx.fillStyle).slice(1), 16) || 0;
+      const color = rgb(((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255);
+      o.text.split("\n").forEach((line, i) => {
+        if (!line) return;
+        const dy = i * o.size * LINE_HEIGHT + ascent;
+        const [x, y] = apply(toPdf, o.x - sin * dy, o.y + cos * dy);
+        page.drawText(line, { x, y, size: o.size * scale, font, color, rotate });
+      });
+    }
+    return rest;
+  }
+
   async function drawEdits(out, page, doc, index) {
     const pdfPage = await doc.pdfjs.getPage(index + 1);
+    const edits = await drawEditTexts(out, page, pdfPage, doc.pages[index].edits);
+    if (!edits.length) return;
     const unit = pdfPage.getViewport({ scale: 1, rotation: 0 });
     const scale = Math.min(4, EXPORT_MAX_PX / Math.max(unit.width, unit.height));
     const viewport = pdfPage.getViewport({ scale, rotation: 0 });
@@ -1751,29 +1975,23 @@
     const layer = document.createElement("canvas");
     layer.width = w;
     layer.height = h;
-    drawObjects(layer.getContext("2d"), doc.pages[index].edits, baseTo(pdfPage, viewport));
-    const alpha = layer.getContext("2d").getImageData(0, 0, w, h).data;
-    // Color: las ediciones sobre blanco, así los bordes y lo transparente quedan claros.
-    const flat = document.createElement("canvas");
-    flat.width = w;
-    flat.height = h;
-    const fctx = flat.getContext("2d");
-    fctx.fillStyle = "#fff";
-    fctx.fillRect(0, 0, w, h);
-    fctx.drawImage(layer, 0, 0);
-    const color = fctx.getImageData(0, 0, w, h).data;
-    const rgb = new Uint8Array(w * h * 3);
+    drawObjects(layer.getContext("2d"), edits, baseTo(pdfPage, viewport));
+    const data = layer.getContext("2d").getImageData(0, 0, w, h).data;
+    // Color sin mezclar con la transparencia (si no, los bordes salen más claros); donde no hay
+    // nada se pone blanco para que no aparezcan rayas oscuras al ampliar la imagen.
+    const pixels = new Uint8Array(w * h * 3);
     const mask = new Uint8Array(w * h);
-    for (let i = 0, j = 0, k = 0; i < color.length; i += 4, j += 3, k++) {
-      rgb[j] = color[i];
-      rgb[j + 1] = color[i + 1];
-      rgb[j + 2] = color[i + 2];
-      mask[k] = alpha[i + 3];
+    for (let i = 0, j = 0, k = 0; i < data.length; i += 4, j += 3, k++) {
+      const a = data[i + 3];
+      pixels[j] = a ? data[i] : 255;
+      pixels[j + 1] = a ? data[i + 1] : 255;
+      pixels[j + 2] = a ? data[i + 2] : 255;
+      mask[k] = a;
     }
     const ctx = out.context;
     const image = { Type: "XObject", Subtype: "Image", Width: w, Height: h, BitsPerComponent: 8 };
     const smask = ctx.register(ctx.flateStream(mask, { ...image, ColorSpace: "DeviceGray" }));
-    const ref = ctx.register(ctx.flateStream(rgb, { ...image, ColorSpace: "DeviceRGB", SMask: smask }));
+    const ref = ctx.register(ctx.flateStream(pixels, { ...image, ColorSpace: "DeviceRGB", SMask: smask }));
     const name = page.node.newXObject("Ed", ref);
     const [x1, y1, x2, y2] = pdfPage.view;
     page.pushOperators(
