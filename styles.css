@@ -441,6 +441,21 @@ a.tool-card:hover, a.tool-card:focus-visible {
 .editor-bar label { display: flex; align-items: center; gap: 6px; font-size: 0.85rem; color: var(--muted); }
 .editor-bar input[type="color"] { width: 34px; height: 30px; padding: 0; border: 1px solid var(--border); border-radius: 6px; background: none; }
 .editor-bar input[type="range"] { width: 90px; }
+#ed-size-label.off { opacity: 0.45; }
+.format-group { padding: 3px 6px; border: 1px solid var(--border); border-radius: 8px; gap: 4px; }
+.format-group select, .format-group input[type="number"] {
+  height: 30px; padding: 0 6px; border: 1px solid var(--border); border-radius: 6px;
+  background: var(--surface); color: inherit; font: inherit; font-size: 0.85rem;
+}
+.format-group select { width: 150px; }
+.format-group input[type="number"] { width: 62px; }
+.format-group input[type="color"] { width: 26px; }
+.fmt { min-width: 32px; padding-left: 6px; padding-right: 6px; }
+.fmt sup { font-size: 0.65em; }
+.fmt.on, .fmt.on:hover:not(:disabled) { background: var(--primary); border-color: var(--primary); color: var(--primary-text); }
+.format-group.idle { opacity: 0.55; }
+.fmt-sep { width: 1px; align-self: stretch; margin: 2px 2px; background: var(--border); }
+.hl-mark { padding: 0 3px; border-bottom: 4px solid var(--hl, #ffeb3b); }
 
 .editor-stage {
   flex: 1;
