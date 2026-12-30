@@ -828,6 +828,32 @@
     return { w, h: lines.length * obj.size * LINE_HEIGHT };
   }
 
+  // Líneas de un texto con su ancho y su sangría según la alineación.
+  // `width` mide una línea (por defecto con la tipografía del navegador).
+  function textLines(obj, width) {
+    measureCtx.font = fontCss(obj);
+    const measure = width || ((t) => measureCtx.measureText(t).width);
+    const lines = obj.text.split("\n").map((text) => ({ text, w: text ? measure(text) : 0 }));
+    const box = Math.max(...lines.map((l) => l.w), 0);
+    const k = obj.align === "center" ? 0.5 : obj.align === "right" ? 1 : 0;
+    lines.forEach((l) => (l.x = (box - l.w) * k));
+    return lines;
+  }
+
+  // Distancia del borde superior de la línea a la línea base.
+  function textAscent(obj) {
+    measureCtx.font = fontCss(obj);
+    measureCtx.textBaseline = "top";
+    const m = measureCtx.measureText("H");
+    measureCtx.textBaseline = "alphabetic";
+    return Math.abs(m.alphabeticBaseline) || obj.size * 0.8;
+  }
+
+  // Subrayado y tachado: posición (desde la línea base, hacia abajo) y grosor.
+  const UNDERLINE = 0.12;
+  const STRIKE = -0.28;
+  const decoWidth = (obj) => Math.max(obj.size * 0.06, 0.4);
+
   function drawObject(ctx, obj) {
     ctx.save();
     if (obj.type === "path") {
@@ -846,10 +872,24 @@
     } else if (obj.type === "text") {
       ctx.translate(obj.x, obj.y);
       ctx.rotate(obj.angle);
+      const lines = textLines(obj);
+      const lh = obj.size * LINE_HEIGHT;
+      if (obj.highlight) {
+        ctx.fillStyle = obj.highlight;
+        lines.forEach((l, i) => l.text && ctx.fillRect(l.x, i * lh, l.w, lh));
+      }
+      const ascent = textAscent(obj);
+      const t = decoWidth(obj);
       ctx.fillStyle = obj.color;
       ctx.font = fontCss(obj);
       ctx.textBaseline = "top";
-      obj.text.split("\n").forEach((line, i) => ctx.fillText(line, 0, i * obj.size * LINE_HEIGHT));
+      lines.forEach((l, i) => {
+        if (!l.text) return;
+        const y = i * lh;
+        ctx.fillText(l.text, l.x, y);
+        if (obj.underline) ctx.fillRect(l.x, y + ascent + obj.size * UNDERLINE - t / 2, l.w, t);
+        if (obj.strike) ctx.fillRect(l.x, y + ascent + obj.size * STRIKE - t / 2, l.w, t);
+      });
     } else if (obj.type === "image") {
       ctx.translate(obj.x, obj.y);
       ctx.rotate(obj.angle);
@@ -1126,7 +1166,12 @@
     // Cada herramienta recuerda su color.
     colors: { text: "#000000", pen: "#000000", highlight: "#ffeb3b", check: "#e11d2a", cross: "#e11d2a", note: "#e11d2a" },
     // y su tamaño: las marcas de glosa van chicas para formularios con mucho dato.
-    sizes: { text: 16, pen: 16, check: 10, cross: 10, note: 8 },
+    sizes: { pen: 16, check: 10, cross: 10 },
+    // Formato con el que empiezan los textos nuevos (tamaño en puntos), como en Word.
+    styles: {
+      text: { family: FONT, size: 12, bold: false, italic: false, underline: false, strike: false, highlight: null, align: "left" },
+      note: { family: FONT, size: 8, bold: false, italic: false, underline: false, strike: false, highlight: null, align: "left" },
+    },
     selected: null,
     drag: null, // acción en curso con el puntero
     pointers: new Map(), // dedos/punteros apoyados, para pellizcar
@@ -1141,8 +1186,9 @@
     pdfPage: null,
   };
 
+  // (sin la marca de "oculto" que lleva un texto mientras se está editando)
   function cloneObjects(list) {
-    return list.map((o) => ({ ...o, points: o.points?.map((p) => [...p]) }));
+    return list.map(({ hidden, ...o }) => ({ ...o, points: o.points?.map((p) => [...p]) }));
   }
 
   // Ángulo que hace falta para que un texto o imagen se vea derecho en la vista actual.
@@ -1283,7 +1329,7 @@
   function setTool(tool) {
     commitText();
     if (ed.colors[ed.tool]) ed.colors[ed.tool] = edColor.value;
-    ed.sizes[ed.tool] = Number(edSize.value);
+    if (ed.sizes[ed.tool]) ed.sizes[ed.tool] = Number(edSize.value);
     ed.tool = tool;
     if (ed.colors[tool]) edColor.value = ed.colors[tool];
     if (ed.sizes[tool]) edSize.value = ed.sizes[tool];
@@ -1293,8 +1339,113 @@
     if (tool === "image") edImageInput.click();
     if (tool === "edittext") loadBlocks();
     else setNote("");
+    refreshFormat();
     redraw();
   }
+
+  // ---------- Formato del texto (fuente, tamaño, negrita, etc.) ----------
+  // Solo tipografías que el PDF trae de serie: así el texto se guarda como texto de verdad.
+  const edFormat = $("#ed-format");
+  const edFont = $("#ed-font");
+  const edFontPdf = $("#ed-font-pdf");
+  const edPt = $("#ed-pt");
+  const edHl = $("#ed-hl");
+  const edSizeLabel = $("#ed-size-label");
+  const FAMILIES = { sans: FONT, serif: '"Times New Roman", Times, serif', mono: '"Courier New", Courier, monospace' };
+  const WORD_SIZES = [8, 9, 10, 11, 12, 14, 16, 18, 20, 22, 24, 26, 28, 36, 48, 72];
+
+  function familyKey(o) {
+    const fam = o.family || FONT;
+    if (o.pdfFamily && fam === o.pdfFamily) return "pdf";
+    if (/^\s*"?(Courier|Liberation Mono)/i.test(fam)) return "mono";
+    if (/^\s*"?(Times|Liberation Serif|DejaVu Serif)/i.test(fam) || /^[^,]*serif\s*$/.test(fam)) return "serif";
+    return "sans";
+  }
+
+  // Lo que cambia la barra de formato: el texto que se escribe, el seleccionado
+  // o, si no hay ninguno, el formato de los próximos textos de la herramienta.
+  function formatTarget() {
+    if (ed.textInput) return ed.textInput.obj;
+    if (ed.selected?.type === "text") return ed.selected;
+    return null;
+  }
+
+  function refreshFormat() {
+    const o = formatTarget();
+    const defaults = ed.styles[ed.tool];
+    const st = o || defaults;
+    // La barra siempre está (para que la hoja no brinque); el tamaño en puntos sustituye a la barrita.
+    edSize.disabled = !!st;
+    edSizeLabel.classList.toggle("off", !!st);
+    edFormat.classList.toggle("idle", !st);
+    edFormat.querySelectorAll("button, select, input").forEach((el) => (el.disabled = !st));
+    if (!st) return;
+    edFontPdf.hidden = !st.pdfFamily;
+    edFont.value = familyKey(st);
+    if (document.activeElement !== edPt) edPt.value = Math.round(st.size * 10) / 10;
+    for (const b of edFormat.querySelectorAll("[data-fmt]")) {
+      const f = b.dataset.fmt;
+      if (f !== "grow" && f !== "shrink") b.classList.toggle("on", !!st[f]);
+    }
+    for (const b of edFormat.querySelectorAll("[data-align]")) b.classList.toggle("on", (st.align || "left") === b.dataset.align);
+    if (st.highlight) edHl.value = st.highlight;
+    edFormat.style.setProperty("--hl", edHl.value);
+  }
+
+  function applyFormat(change, undoable = true) {
+    const o = formatTarget();
+    const st = o || ed.styles[ed.tool];
+    if (!st) return;
+    if (o && undoable && (o === ed.selected || ed.textInput?.existing)) pushUndo();
+    change(st);
+    if (ed.textInput) {
+      ed.textInput.styled = true;
+      styleTextInput();
+    }
+    refreshFormat();
+    redraw();
+  }
+
+  function toggleFormat(f) {
+    if (f === "highlight") applyFormat((o) => (o.highlight = o.highlight ? null : edHl.value));
+    else applyFormat((o) => (o[f] = !o[f]));
+  }
+
+  const keepFocus = () => ed.textInput?.ta.focus();
+  edFormat.querySelectorAll("button").forEach((b) => {
+    // Que el clic no le quite el cursor al cuadro donde se escribe.
+    b.addEventListener("mousedown", (e) => e.preventDefault());
+    b.addEventListener("click", () => {
+      const f = b.dataset.fmt;
+      if (b.dataset.align) applyFormat((o) => (o.align = b.dataset.align));
+      else if (f === "grow" || f === "shrink") {
+        applyFormat((o) => {
+          const up = f === "grow";
+          const next = up ? WORD_SIZES.find((n) => n > o.size + 0.01) : [...WORD_SIZES].reverse().find((n) => n < o.size - 0.01);
+          o.size = next || Math.max(4, Math.min(200, o.size + (up ? 12 : -1)));
+        });
+      } else toggleFormat(f);
+      keepFocus();
+    });
+  });
+  edFont.addEventListener("change", () => {
+    applyFormat((o) => (o.family = edFont.value === "pdf" ? o.pdfFamily : FAMILIES[edFont.value]));
+    keepFocus();
+  });
+  let ptUndo = true;
+  edPt.addEventListener("focus", () => (ptUndo = true));
+  edPt.addEventListener("input", () => {
+    const v = Number(edPt.value);
+    if (!(v >= 4 && v <= 200)) return;
+    applyFormat((o) => (o.size = v), ptUndo);
+    ptUndo = false;
+  });
+  edPt.addEventListener("keydown", (e) => {
+    e.stopPropagation();
+    if (e.key === "Enter") keepFocus();
+  });
+  edPt.addEventListener("blur", () => refreshFormat());
+  edHl.addEventListener("input", () => applyFormat((o) => (o.highlight = edHl.value)));
 
   async function loadBlocks() {
     const { doc, index } = ed;
@@ -1355,6 +1506,7 @@
   function select(obj) {
     ed.selected = obj;
     edDelete.disabled = !obj;
+    refreshFormat();
     redraw();
   }
 
@@ -1664,13 +1816,9 @@
   function textFromBlock(block) {
     const obj = {
       type: "text", text: block.text, size: block.size, color: block.color || sampleColor(block.frame), angle: block.angle,
-      family: block.font.family, bold: block.font.bold, italic: block.font.italic, x: 0, y: 0,
+      family: block.font.family, pdfFamily: block.font.family, bold: block.font.bold, italic: block.font.italic, x: 0, y: 0,
     };
-    measureCtx.font = fontCss(obj);
-    measureCtx.textBaseline = "top";
-    const m = measureCtx.measureText("H");
-    measureCtx.textBaseline = "alphabetic";
-    const ascent = Math.abs(m.alphabeticBaseline) || obj.size * 0.8;
+    const ascent = textAscent(obj);
     obj.x = block.baseline[0] + Math.sin(block.angle) * ascent;
     obj.y = block.baseline[1] - Math.cos(block.angle) * ascent;
     return obj;
@@ -1679,10 +1827,9 @@
   // Cuadro de texto flotante para escribir, editar un texto añadido o cambiar uno del PDF (block).
   function openTextInput(existing, x, y, block) {
     const obj = existing || (block ? textFromBlock(block) : {
-      type: "text", x, y, text: "", size: Number(edSize.value), color: edColor.value, angle: uprightAngle(),
+      type: "text", x, y, text: "", ...ed.styles[ed.tool], color: edColor.value, angle: uprightAngle(),
     });
     const k = cssPerPixel();
-    const scale = Math.hypot(ed.toCanvas[0], ed.toCanvas[1]) * k;
     const [cx, cy] = apply(ed.toCanvas, obj.x, obj.y);
     const ta = document.createElement("textarea");
     ta.className = "ed-text";
@@ -1690,25 +1837,30 @@
     ta.rows = Math.max(1, obj.text.split("\n").length);
     ta.style.left = `${cx * k}px`;
     ta.style.top = `${cy * k}px`;
-    ta.style.font = fontCss({ ...obj, size: obj.size * scale });
     ta.style.lineHeight = String(LINE_HEIGHT);
-    ta.style.color = obj.color;
-    if (obj.text) {
-      ta.wrap = "off";
-      ta.style.width = `${textBox(obj).w * scale + 24}px`;
-    }
-    if (block) ta.style.background = "#fff";
+    if (obj.text) ta.wrap = "off";
     ta.placeholder = "Escribe aquí…";
     edWrap.appendChild(ta);
     ed.textInput = { ta, obj, existing: !!existing, block };
+    styleTextInput();
     if (existing) {
       // Se oculta mientras se edita para no verlo duplicado.
       existing.hidden = true;
     }
+    refreshFormat();
     redraw();
+    ta.addEventListener("input", () => {
+      if (!ta.value) return;
+      ta.wrap = "off";
+      styleTextInput();
+    });
     ta.addEventListener("keydown", (e) => {
       e.stopPropagation();
-      if (e.key === "Enter" && !e.shiftKey) {
+      const fmt = (e.ctrlKey || e.metaKey) && !e.altKey && { b: "bold", i: "italic", u: "underline" }[e.key.toLowerCase()];
+      if (fmt) {
+        e.preventDefault();
+        toggleFormat(fmt);
+      } else if (e.key === "Enter" && !e.shiftKey) {
         e.preventDefault();
         commitText();
       } else if (e.key === "Escape") {
@@ -1719,15 +1871,31 @@
     if (block) ta.select();
   }
 
+  // El cuadro de escritura se ve con el mismo formato que tendrá el texto.
+  function styleTextInput() {
+    const t = ed.textInput;
+    if (!t) return;
+    const { ta, obj, block } = t;
+    const scale = Math.hypot(ed.toCanvas[0], ed.toCanvas[1]) * cssPerPixel();
+    ta.style.font = fontCss({ ...obj, size: obj.size * scale });
+    ta.style.lineHeight = String(LINE_HEIGHT);
+    ta.style.color = obj.color;
+    ta.style.textDecoration = [obj.underline && "underline", obj.strike && "line-through"].filter(Boolean).join(" ") || "none";
+    ta.style.textAlign = obj.align || "left";
+    ta.style.background = obj.highlight || (block ? "#fff" : "");
+    if (ta.value) ta.style.width = `${textBox({ ...obj, text: ta.value }).w * scale + 24}px`;
+  }
+
   function commitText(cancel = false) {
     const t = ed.textInput;
     if (!t) return;
     ed.textInput = null;
+    refreshFormat();
     const text = t.ta.value.replace(/\s+$/, "");
     t.ta.remove();
     if (t.block?.ocr) {
       // Un texto digitalizado es parte de la imagen: se cubre con el color del fondo.
-      if (!cancel && text !== t.block.text) {
+      if (!cancel && (text !== t.block.text || t.styled)) {
         pushUndo();
         const f = t.block.frame;
         ed.objects.push({
@@ -1741,8 +1909,8 @@
         }
       }
     } else if (t.block) {
-      // Solo si el texto cambió se quita el original del PDF.
-      if (!cancel && text !== t.block.text) {
+      // Solo si el texto (o su formato) cambió se quita el original del PDF.
+      if (!cancel && (text !== t.block.text || t.styled)) {
         pushUndo();
         ed.removals = ed.removals.concat(t.block.removals);
         if (text) {
@@ -1843,6 +2011,10 @@
 
   // Cambiar color o tamaño afecta también al elemento seleccionado.
   edColor.addEventListener("input", () => {
+    if (ed.textInput) {
+      applyFormat((t) => (t.color = edColor.value));
+      return;
+    }
     const o = ed.selected;
     if (!o || o.type === "image" || (o.type === "rect" && o.alpha === 1)) return;
     pushUndo();
@@ -1865,6 +2037,9 @@
     if ((e.key === "Delete" || e.key === "Backspace") && ed.selected) {
       e.preventDefault();
       deleteSelected();
+    } else if (ctrl && ed.selected?.type === "text" && { b: 1, i: 1, u: 1 }[e.key.toLowerCase()]) {
+      e.preventDefault();
+      toggleFormat({ b: "bold", i: "italic", u: "underline" }[e.key.toLowerCase()]);
     } else if (!ctrl && !e.altKey && { v: "check", x: "cross", n: "note" }[e.key.toLowerCase()]) {
       setTool({ v: "check", x: "cross", n: "note" }[e.key.toLowerCase()]);
     } else if (e.key.toLowerCase() === "z" && ctrl) {
@@ -1941,23 +2116,51 @@
       }
       texts.unshift({ o, font });
     }
-    for (const { o, font } of texts) {
-      measureCtx.font = fontCss(o);
-      measureCtx.textBaseline = "top";
-      const ascent = Math.abs(measureCtx.measureText("H").alphabeticBaseline) || o.size * 0.8;
-      measureCtx.textBaseline = "alphabetic";
+    const toRgb = (css) => {
+      measureCtx.fillStyle = css;
+      const n = parseInt(String(measureCtx.fillStyle).slice(1), 16) || 0;
+      return rgb(((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255);
+    };
+    const placed = texts.map(({ o, font }) => {
       const [cos, sin] = [Math.cos(o.angle), Math.sin(o.angle)];
       const dir = [toPdf[0] * cos + toPdf[2] * sin, toPdf[1] * cos + toPdf[3] * sin];
-      const scale = Math.hypot(...dir);
-      const rotate = degrees((Math.atan2(dir[1], dir[0]) * 180) / Math.PI);
-      measureCtx.fillStyle = o.color;
-      const n = parseInt(String(measureCtx.fillStyle).slice(1), 16) || 0;
-      const color = rgb(((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255);
-      o.text.split("\n").forEach((line, i) => {
-        if (!line) return;
-        const dy = i * o.size * LINE_HEIGHT + ascent;
-        const [x, y] = apply(toPdf, o.x - sin * dy, o.y + cos * dy);
-        page.drawText(line, { x, y, size: o.size * scale, font, color, rotate });
+      return {
+        o, font, cos, sin,
+        scale: Math.hypot(...dir),
+        rotate: degrees((Math.atan2(dir[1], dir[0]) * 180) / Math.PI),
+        // Punto del marco del texto (lx a lo largo, ly hacia abajo) en coordenadas del PDF.
+        at: (lx, ly) => apply(toPdf, o.x + cos * lx - sin * ly, o.y + sin * lx + cos * ly),
+        lines: textLines(o, (t) => font.widthOfTextAtSize(t, o.size)),
+        lh: o.size * LINE_HEIGHT,
+      };
+    });
+    // Primero los resaltados, para que queden debajo de las letras.
+    for (const p of placed) {
+      if (!p.o.highlight) continue;
+      const color = toRgb(p.o.highlight);
+      p.lines.forEach((l, i) => {
+        if (!l.text) return;
+        const [x, y] = p.at(l.x, (i + 1) * p.lh);
+        page.drawRectangle({ x, y, width: l.w * p.scale, height: p.lh * p.scale, color, rotate: p.rotate });
+      });
+    }
+    for (const { o, font, scale, rotate, at, lines, lh } of placed) {
+      const ascent = textAscent(o);
+      const color = toRgb(o.color);
+      const t = decoWidth(o);
+      const rule = (l, top, offset) => {
+        const y = top + ascent + o.size * offset;
+        const [x1, y1] = at(l.x, y);
+        const [x2, y2] = at(l.x + l.w, y);
+        page.drawLine({ start: { x: x1, y: y1 }, end: { x: x2, y: y2 }, thickness: t * scale, color });
+      };
+      lines.forEach((l, i) => {
+        if (!l.text) return;
+        const top = i * lh;
+        const [x, y] = at(l.x, top + ascent);
+        page.drawText(l.text, { x, y, size: o.size * scale, font, color, rotate });
+        if (o.underline) rule(l, top, UNDERLINE);
+        if (o.strike) rule(l, top, STRIKE);
       });
     }
     return rest;

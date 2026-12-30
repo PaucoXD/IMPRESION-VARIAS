@@ -132,9 +132,38 @@
         <button class="btn small tool glosa" data-tool="cross" title="Clic para poner un tache ✗ (tecla X)">✗</button>
         <button class="btn small tool glosa" data-tool="note" title="Clic para escribir una nota corta en rojo (tecla N)">Nota</button>
       </div>
+      <div class="editor-group format-group idle" id="ed-format" title="Formato del texto">
+        <select id="ed-font" title="Fuente">
+          <option value="sans" style="font-family: Arial, Helvetica, sans-serif">Arial</option>
+          <option value="serif" style="font-family: 'Times New Roman', Times, serif">Times New Roman</option>
+          <option value="mono" style="font-family: 'Courier New', Courier, monospace">Courier New</option>
+          <option value="pdf" id="ed-font-pdf" hidden>Fuente del PDF</option>
+        </select>
+        <input type="number" id="ed-pt" min="4" max="200" step="0.5" value="12" title="Tamaño de fuente (puntos)">
+        <button class="btn small ghost fmt" data-fmt="grow" title="Aumentar tamaño de fuente">A<sup>+</sup></button>
+        <button class="btn small ghost fmt" data-fmt="shrink" title="Disminuir tamaño de fuente">A<sup>−</sup></button>
+        <span class="fmt-sep"></span>
+        <button class="btn small ghost fmt" data-fmt="bold" title="Negrita (Ctrl+B)"><b>N</b></button>
+        <button class="btn small ghost fmt" data-fmt="italic" title="Cursiva (Ctrl+I)"><i>K</i></button>
+        <button class="btn small ghost fmt" data-fmt="underline" title="Subrayado (Ctrl+U)"><u>S</u></button>
+        <button class="btn small ghost fmt" data-fmt="strike" title="Tachado"><s>abc</s></button>
+        <span class="fmt-sep"></span>
+        <button class="btn small ghost fmt" data-fmt="highlight" title="Color de resaltado del texto"><span class="hl-mark">ab</span></button>
+        <input type="color" id="ed-hl" value="#ffeb3b" title="Elegir color de resaltado">
+        <span class="fmt-sep"></span>
+        <button class="btn small ghost fmt" data-align="left" title="Alinear a la izquierda">
+          <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M2 3h12M2 6.5h8M2 10h12M2 13.5h8" stroke="currentColor" stroke-width="1.6"/></svg>
+        </button>
+        <button class="btn small ghost fmt" data-align="center" title="Centrar">
+          <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M2 3h12M4 6.5h8M2 10h12M4 13.5h8" stroke="currentColor" stroke-width="1.6"/></svg>
+        </button>
+        <button class="btn small ghost fmt" data-align="right" title="Alinear a la derecha">
+          <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M2 3h12M6 6.5h8M2 10h12M6 13.5h8" stroke="currentColor" stroke-width="1.6"/></svg>
+        </button>
+      </div>
       <div class="editor-group">
         <label>Color <input type="color" id="ed-color" value="#000000"></label>
-        <label>Tamaño <input type="range" id="ed-size" min="6" max="72" value="16"></label>
+        <label id="ed-size-label">Tamaño <input type="range" id="ed-size" min="6" max="72" value="16"></label>
         <button class="btn small ghost" id="ed-delete" disabled title="Borrar el elemento seleccionado (Supr)">Borrar elemento</button>
         <button class="btn small ghost" id="ed-undo" title="Deshacer (Ctrl+Z)">Deshacer</button>
         <button class="btn small ghost" id="ed-clear">Borrar todo</button>
